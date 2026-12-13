@@ -198,6 +198,10 @@ public struct AtomicLong
             if (prior == current)
                 return value;
 
+            // The competing writer may already have satisfied the bound.
+            if (value <= prior)
+                return prior;
+
             spin.SpinOnce();
         }
     }
@@ -222,6 +226,10 @@ public struct AtomicLong
             if (prior == current)
                 return value;
 
+            // The competing writer may already have satisfied the bound.
+            if (value >= prior)
+                return prior;
+
             spin.SpinOnce();
         }
     }
@@ -233,10 +241,10 @@ public struct AtomicLong
     /// </summary>
     /// <param name="update">Function that computes a replacement value from the current value.</param>
     /// <returns>The updated value.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public long Update(Func<long, long> update)
     {
-        if (update is null)
-            throw new ArgumentNullException(nameof(update));
+        ArgumentNullException.ThrowIfNull(update);
 
         var spin = new SpinWait();
 
@@ -249,7 +257,7 @@ public struct AtomicLong
             if (prior == original)
                 return next;
 
-            spin.SpinOnce();
+            Backoff(ref spin);
         }
     }
 
@@ -260,15 +268,37 @@ public struct AtomicLong
     /// <param name="original">Value observed before the attempted update.</param>
     /// <param name="updated">Value produced by the attempted update.</param>
     /// <returns>true if the requested update was applied; otherwise, false.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryUpdate(Func<long, long> update, out long original, out long updated)
     {
-        if (update is null)
-            throw new ArgumentNullException(nameof(update));
+        ArgumentNullException.ThrowIfNull(update);
 
-        original = Volatile.Read(ref _value);
-        updated = update(original);
+        long current = Volatile.Read(ref _value);
+        long next = update(current);
+        original = current;
+        updated = next;
+        return Interlocked.CompareExchange(ref _value, next, current) == current;
+    }
 
-        return Interlocked.CompareExchange(ref _value, updated, original) == original;
+    /// <summary>
+    /// Attempts one atomic update with caller-supplied state so the callback can be static.
+    /// </summary>
+    /// <typeparam name="TState">The state passed to the callback.</typeparam>
+    /// <param name="state">State supplied to the callback.</param>
+    /// <param name="update">Computes the proposed replacement exactly once.</param>
+    /// <param name="original">The value read before invoking the callback.</param>
+    /// <param name="updated">The proposed replacement, even if the exchange fails.</param>
+    /// <returns>True if the replacement was published.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryUpdate<TState>(TState state, Func<long, TState, long> update, out long original, out long updated)
+    {
+        ArgumentNullException.ThrowIfNull(update);
+
+        long current = Volatile.Read(ref _value);
+        long next = update(current, state);
+        original = current;
+        updated = next;
+        return Interlocked.CompareExchange(ref _value, next, current) == current;
     }
 
     /// <summary>
@@ -278,10 +308,10 @@ public struct AtomicLong
     /// <param name="x">Operand passed to the accumulator function.</param>
     /// <param name="accumulator">Function that combines the current value with the supplied operand.</param>
     /// <returns>The resulting value.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public long Accumulate(long x, Func<long, long, long> accumulator)
     {
-        if (accumulator is null)
-            throw new ArgumentNullException(nameof(accumulator));
+        ArgumentNullException.ThrowIfNull(accumulator);
 
         var spin = new SpinWait();
 
@@ -294,7 +324,7 @@ public struct AtomicLong
             if (prior == original)
                 return next;
 
-            spin.SpinOnce();
+            Backoff(ref spin);
         }
     }
 
@@ -305,6 +335,7 @@ public struct AtomicLong
     /// <param name="state">State passed to each invocation.</param>
     /// <param name="update">A callback that may run multiple times when another writer wins a race.</param>
     /// <returns>The successfully published value.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public long Update<TState>(TState state, Func<long, TState, long> update)
     {
         ArgumentNullException.ThrowIfNull(update);
@@ -317,8 +348,19 @@ public struct AtomicLong
             if (prior == original)
                 return next;
 
-            spin.SpinOnce();
+            Backoff(ref spin);
         }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Backoff(ref SpinWait spin)
+    {
+        // Retry isolated collisions promptly. After repeated losses, give the
+        // writer a longer burst before competing for the same cache line again.
+        if (spin.Count >= 2 && !spin.NextSpinWillYield)
+            Thread.SpinWait(64);
+
+        spin.SpinOnce();
     }
 
     /// <summary>

@@ -48,6 +48,36 @@ public sealed class NumericRegressionTests
         await Assert.That(() => holder.Value.Update(1, (Func<long, int, long>)null!)).Throws<ArgumentNullException>();
     }
 
+    [Test]
+    public async Task TryUpdate_uses_state_once_and_reports_a_lost_race()
+    {
+        var holder = new Holder();
+        bool won = holder.Value.TryUpdate(3, static (x, delta) => x + delta, out long original, out long updated);
+        await Assert.That(won).IsTrue();
+        await Assert.That(original).IsEqualTo(0L);
+        await Assert.That(updated).IsEqualTo(3L);
+
+        won = holder.Value.TryUpdate(holder, static (x, state) =>
+        {
+            state.Value.Increment();
+            return x + 10;
+        }, out original, out updated);
+        await Assert.That(won).IsFalse();
+        await Assert.That(original).IsEqualTo(3L);
+        await Assert.That(updated).IsEqualTo(13L);
+        await Assert.That(holder.Value.Read()).IsEqualTo(4L);
+    }
+
+    [Test]
+    public async Task Aliased_outputs_do_not_change_the_compare_exchange_operand()
+    {
+        var value = new AtomicLong(5);
+        bool won = value.TryUpdate(static x => x + 1, out long result, out result);
+        await Assert.That(won).IsTrue();
+        await Assert.That(result).IsEqualTo(6L);
+        await Assert.That(value.Read()).IsEqualTo(6L);
+    }
+
     private sealed class Holder
     {
         public AtomicLong Value = new();
