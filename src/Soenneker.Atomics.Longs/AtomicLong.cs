@@ -27,7 +27,7 @@ public struct AtomicLong
     public long Value
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => Volatile.Read(ref _value);
+        readonly get => Volatile.Read(in _value);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         set => Interlocked.Exchange(ref _value, value);
@@ -38,7 +38,7 @@ public struct AtomicLong
     /// </summary>
     /// <returns>The current value observed with acquire memory-ordering semantics.</returns>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public long Read() => Volatile.Read(ref _value);
+    public readonly long Read() => Volatile.Read(in _value);
 
     /// <summary>
     /// Writes the value atomically.
@@ -186,24 +186,12 @@ public struct AtomicLong
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public long SetIfGreater(long value)
     {
-        var spin = new SpinWait();
+        long current = Volatile.Read(ref _value);
+        if (value <= current)
+            return current;
 
-        while (true)
-        {
-            long current = Volatile.Read(ref _value);
-            if (value <= current)
-                return current;
-
-            long prior = Interlocked.CompareExchange(ref _value, value, current);
-            if (prior == current)
-                return value;
-
-            // The competing writer may already have satisfied the bound.
-            if (value <= prior)
-                return prior;
-
-            spin.SpinOnce();
-        }
+        long observed = Interlocked.CompareExchange(ref _value, value, current);
+        return observed == current ? value : RetryBound(value, observed, greater: true);
     }
 
     /// <summary>
@@ -214,24 +202,31 @@ public struct AtomicLong
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public long SetIfLess(long value)
     {
-        var spin = new SpinWait();
+        long current = Volatile.Read(ref _value);
+        if (value >= current)
+            return current;
 
-        while (true)
+        long observed = Interlocked.CompareExchange(ref _value, value, current);
+        return observed == current ? value : RetryBound(value, observed, greater: false);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private long RetryBound(long value, long observed, bool greater)
+    {
+        var spin = new SpinWait();
+        while (greater ? value > observed : value < observed)
         {
+            spin.SpinOnce();
             long current = Volatile.Read(ref _value);
-            if (value >= current)
+            if (greater ? value <= current : value >= current)
                 return current;
 
-            long prior = Interlocked.CompareExchange(ref _value, value, current);
-            if (prior == current)
+            observed = Interlocked.CompareExchange(ref _value, value, current);
+            if (observed == current)
                 return value;
-
-            // The competing writer may already have satisfied the bound.
-            if (value >= prior)
-                return prior;
-
-            spin.SpinOnce();
         }
+
+        return observed;
     }
 
     // ---- CAS-loop transforms ----
@@ -247,6 +242,7 @@ public struct AtomicLong
         ArgumentNullException.ThrowIfNull(update);
 
         var spin = new SpinWait();
+        bool retried = false;
 
         while (true)
         {
@@ -257,7 +253,8 @@ public struct AtomicLong
             if (prior == original)
                 return next;
 
-            Backoff(ref spin);
+            Backoff(ref spin, prior, retried);
+            retried = true;
         }
     }
 
@@ -314,6 +311,7 @@ public struct AtomicLong
         ArgumentNullException.ThrowIfNull(accumulator);
 
         var spin = new SpinWait();
+        bool retried = false;
 
         while (true)
         {
@@ -324,7 +322,8 @@ public struct AtomicLong
             if (prior == original)
                 return next;
 
-            Backoff(ref spin);
+            Backoff(ref spin, prior, retried);
+            retried = true;
         }
     }
 
@@ -340,6 +339,7 @@ public struct AtomicLong
     {
         ArgumentNullException.ThrowIfNull(update);
         var spin = new SpinWait();
+        bool retried = false;
         while (true)
         {
             long original = Volatile.Read(ref _value);
@@ -348,17 +348,21 @@ public struct AtomicLong
             if (prior == original)
                 return next;
 
-            Backoff(ref spin);
+            Backoff(ref spin, prior, retried);
+            retried = true;
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void Backoff(ref SpinWait spin)
+    private void Backoff(ref SpinWait spin, long observed, bool retried)
     {
-        // Retry isolated collisions promptly. After repeated losses, give the
-        // writer a longer burst before competing for the same cache line again.
-        if (spin.Count >= 2 && !spin.NextSpinWillYield)
-            Thread.SpinWait(64);
+        // Skip the delay for an isolated collision. Space out retries if the
+        // value is still changing, then let SpinWait yield under sustained load.
+        if (!retried && Volatile.Read(ref _value) == observed)
+            return;
+
+        if (!spin.NextSpinWillYield)
+            Thread.SpinWait(128);
 
         spin.SpinOnce();
     }
@@ -366,6 +370,6 @@ public struct AtomicLong
     /// <summary>
     /// Returns a string representation of the current value.
     /// </summary>
-    public override string ToString() => Volatile.Read(ref _value)
+    public override readonly string ToString() => Volatile.Read(in _value)
                                                  .ToString();
 }

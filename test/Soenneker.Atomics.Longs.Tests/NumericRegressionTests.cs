@@ -7,6 +7,25 @@ namespace Soenneker.Atomics.Longs.Tests;
 public sealed class NumericRegressionTests
 {
     [Test]
+    public async ValueTask Repeated_collisions_recompute_from_the_latest_value(CancellationToken cancellationToken)
+    {
+        var holder = new Holder();
+        int calls = 0;
+
+        long result = holder.Value.Accumulate(5, (current, delta) =>
+        {
+            if (++calls <= 4)
+                holder.Value.Increment();
+
+            return current + delta;
+        });
+
+        await Assert.That(calls).IsEqualTo(5);
+        await Assert.That(result).IsEqualTo((long)9);
+        await Assert.That(holder.Value.Read()).IsEqualTo(result);
+    }
+
+    [Test]
     public async ValueTask Updates_and_accumulations_preserve_concurrent_writes(CancellationToken cancellationToken)
     {
         var holder = new Holder();
